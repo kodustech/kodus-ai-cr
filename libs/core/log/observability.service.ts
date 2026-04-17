@@ -6,7 +6,20 @@ import { ConnectionString } from 'connection-string';
 import { DatabaseConnection } from '@libs/core/infrastructure/config/types';
 
 import { createLogger } from '@kodus/flow';
-import { TokenTrackingHandler } from '@kodus/kodus-common/llm';
+import { TokenTrackingHandler, BYOKConfig } from '@kodus/kodus-common/llm';
+
+/**
+ * Resolves a raw model name (from LangChain) to include the BYOK provider prefix.
+ * Matches against main and fallback configs to pick the correct provider.
+ */
+function resolveModelName(rawModel: string, byokConfig?: BYOKConfig): string {
+    if (!byokConfig) return rawModel;
+    if (byokConfig.main?.model === rawModel)
+        return `${byokConfig.main.provider}:${rawModel}`;
+    if (byokConfig.fallback?.model === rawModel)
+        return `${byokConfig.fallback.provider}:${rawModel}`;
+    return rawModel;
+}
 
 export type TokenUsage = {
     input_tokens?: number;
@@ -278,10 +291,12 @@ export class ObservabilityService implements OnModuleInit {
             metadata,
             runName: explicitName,
             reset,
+            byokConfig: finalizeByokConfig,
         }: {
             metadata?: Record<string, any>;
             runName?: string;
             reset?: boolean;
+            byokConfig?: BYOKConfig;
         } = {}) => {
             const obs = this.getObsInstance();
             const span = obs.getCurrentSpan();
@@ -294,6 +309,14 @@ export class ObservabilityService implements OnModuleInit {
 
             const s = this.summarize(usages);
 
+            // Resolve model names with BYOK provider prefix when available
+            const resolvedModels = s.modelsArr.map((m) =>
+                resolveModelName(m, finalizeByokConfig),
+            );
+            const resolvedModel = resolvedModels.length
+                ? resolvedModels.join(',')
+                : undefined;
+
             if (span) {
                 span.setAttributes({
                     'gen_ai.usage.total_tokens': s.totalTokens,
@@ -302,8 +325,8 @@ export class ObservabilityService implements OnModuleInit {
                     ...(s.reasoningTokens > 0 && {
                         'gen_ai.usage.reasoning_tokens': s.reasoningTokens,
                     }),
-                    ...(s.modelsArr.length && {
-                        'gen_ai.response.model': s.modelsArr.join(','),
+                    ...(resolvedModel && {
+                        'gen_ai.response.model': resolvedModel,
                     }),
                     ...(runKey && { 'gen_ai.run.id': runKey }),
                     ...((explicitName ?? runName ?? resolvedName) && {
@@ -342,9 +365,16 @@ export class ObservabilityService implements OnModuleInit {
         spanName: string;
         runName?: string;
         attrs?: Record<string, any>;
+        byokConfig?: BYOKConfig;
         exec: (callbacks: any[]) => Promise<T>;
     }): Promise<{ result: T; usage: any }> {
-        const { spanName, runName, attrs, exec } = params;
+        const {
+            spanName,
+            runName,
+            attrs,
+            byokConfig: spanByokConfig,
+            exec,
+        } = params;
         const obs = this.getObsInstance();
         const span = obs.startSpan(spanName);
 
@@ -365,6 +395,7 @@ export class ObservabilityService implements OnModuleInit {
                 const usage = await finalize({
                     metadata: attrs,
                     reset: true,
+                    byokConfig: spanByokConfig,
                 });
                 return { result, usage };
             });
